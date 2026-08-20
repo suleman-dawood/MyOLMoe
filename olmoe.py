@@ -15,6 +15,7 @@ hidden_dim = 16
 lr = 0.0001
 num_epochs = 10000
 num_layers = 8
+rope_theta = 10000
 vocab_size = len(characters)
 
 
@@ -42,26 +43,42 @@ class OLMoeConfig:
         self.head_size = head_size
         self.num_layers = num_layers
         self.head_num = head_num
+        self.rope_theta = rope_theta
 
 class CausalAttention(nn.Module):
     def __init__(self, config):
         super().__init__()
         self.head_num = config.head_num
         self.head_size = config.head_size
+        self.rope_theta = config.rope_theta
+
         self.query = nn.Linear(config.embed_dim, config.embed_dim)
         self.key = nn.Linear(config.embed_dim, config.embed_dim)
         self.value = nn.Linear(config.embed_dim, config.embed_dim)
         self.proj = nn.Linear(config.embed_dim, config.embed_dim)
+
+        self.q_norm = nn.RMSNorm(config.head_size)
+        self.k_norm = nn.RMSNorm(config.head_size)
         self.register_buffer("mask",
                              torch.tril(torch.ones(config.block_size, config.block_size)))
+
+        half = config.head_size // 2
+        inv_freq = 1.0 / (self.rope_theta ** (torch.arange(0, half).float() / half))
+        pos = torch.arange(config.block_size).float()
+        angles = torch.outer(pos, inv_freq)
+        emb = torch.cat((angles, angles), dim=-1)
+        self.register_buffer("rope_cos", emb.cos())
+        self.register_buffer("rope_sin", emb.sin())
 
     def forward(self, x):
         batch, block, embed = x.shape
 
         q = self.query(x).view(batch, block, self.head_num, self.head_size).transpose(1, 2)
+        q = self.q_norm(q)
         k = self.key(x).view(batch, block, self.head_num, self.head_size).transpose(1, 2)
+        k = self.k_norm(k)
         v = self.value(x).view(batch, block, self.head_num, self.head_size).transpose(1, 2)
-
+        q, k = self.apply_rope(q, k, block)
         attention = q @ k.transpose(-2, -1)
         attention = attention / (self.head_size ** 0.5)
         attention = attention.masked_fill(self.mask[:block, :block] == 0, float('-inf'))
@@ -71,18 +88,30 @@ class CausalAttention(nn.Module):
         attention = attention.transpose(1, 2).reshape(batch, block, embed)
         return self.proj(attention)
 
+    @staticmethod
+    def rotate_half(x):
+        x1, x2 = x.chunk(2, dim=-1)
+        return torch.cat((-x2, x1), dim=-1)
+
+    def apply_rope(self, q, k, block):
+        cos = self.rope_cos[:block]
+        sin = self.rope_sin[:block]
+        q = q * cos + self.rotate_half(q) * sin
+        k = k * cos + self.rotate_half(k) * sin
+        return q, k
+
 
 class MLP(nn.Module):
     def __init__(self, config):
         super().__init__()
-        self.linear = nn.Linear(config.embed_dim, 4 * config.embed_dim)
-        self.activate = nn.ReLU()
-        self.proj = nn.Linear(4 * config.embed_dim, config.embed_dim)
+        self.up = nn.Linear(config.embed_dim, 4 * config.embed_dim)
+        self.gate = nn.Linear(config.embed_dim, 4 * config.embed_dim)
+        self.activate = nn.SiLU()
+        self.down = nn.Linear(4 * config.embed_dim, config.embed_dim)
 
     def forward(self, x):
-        x = self.linear(x)
-        x = self.activate(x)
-        x = self.proj(x)
+        x = self.activate(self.gate(x)) * self.up(x)
+        x = self.down(x)
         return x
 
 class Block(nn.Module):
@@ -90,19 +119,18 @@ class Block(nn.Module):
         super().__init__()
         self.mlp = MLP(config)
         self.attention = CausalAttention(config)
-        self.ln1 = nn.LayerNorm(config.embed_dim)
-        self.ln2 = nn.LayerNorm(config.embed_dim)
+        self.norm1 = nn.RMSNorm(config.embed_dim)
+        self.norm2 = nn.RMSNorm(config.embed_dim)
 
     def forward(self, x):
-        x = x + self.attention(self.ln1(x))
-        x = x + self.mlp(self.ln2(x))
+        x = x + self.attention(self.norm1(x))
+        x = x + self.mlp(self.norm2(x))
         return x
 
 class MyOLMoe(nn.Module):
     def __init__(self, config):
         super().__init__()
         self.token_embeddings = nn.Parameter(torch.randn(config.vocab_size, config.embed_dim))
-        self.position_embeddings = nn.Parameter(torch.randn(config.block_size, config.embed_dim))
         blocks = []
         for _ in range(num_layers):
             blocks.append(Block(config))
@@ -110,7 +138,7 @@ class MyOLMoe(nn.Module):
         self.proj = nn.Linear(config.embed_dim, vocab_size)
 
     def forward(self, x):
-        embeddings = self.token_embeddings[x] + self.position_embeddings[:x.shape[1]]
+        embeddings = self.token_embeddings[x]
         x = self.blocks(embeddings)
         logits = self.proj(x)
         return logits
