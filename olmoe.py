@@ -8,11 +8,12 @@ characters = sorted(set(text))
 batch_size = 16
 block_size = 32
 embed_dim = 64
-eval_step = 1000
+eval_step = 500
 head_size = 8
 hidden_dim = 16
 lr = 0.0001
-num_epochs = 100000
+num_epochs = 10000
+num_layers = 8
 vocab_size = len(characters)
 
 
@@ -38,6 +39,7 @@ class OLMoeConfig:
         self.hidden_dim = hidden_dim
         self.block_size = block_size
         self.head_size = head_size
+        self.num_layers = num_layers
 
 class CausalAttention(nn.Module):
     def __init__(self, config):
@@ -46,6 +48,7 @@ class CausalAttention(nn.Module):
         self.query = nn.Linear(config.embed_dim, config.head_size)
         self.key = nn.Linear(config.embed_dim, config.head_size)
         self.value = nn.Linear(config.embed_dim, config.head_size)
+        self.proj = nn.Linear(config.head_size, config.embed_dim)
         self.register_buffer("mask",
                              torch.tril(torch.ones(config.block_size, config.block_size)))
 
@@ -59,20 +62,51 @@ class CausalAttention(nn.Module):
         attention = attention / (self.head_size ** 0.5)
         attention = attention.masked_fill(self.mask[:block, :block] == 0, float('-inf'))
         attention = F.softmax(attention, dim=-1)
-        
-        return attention @ v
+        attention = attention @ v
+        return self.proj(attention)
+
+
+class MLP(nn.Module):
+    def __init__(self, config):
+        super().__init__()
+        self.linear = nn.Linear(config.embed_dim, 4 * config.embed_dim)
+        self.activate = nn.ReLU()
+        self.proj = nn.Linear(4 * config.embed_dim, config.embed_dim)
+
+    def forward(self, x):
+        x = self.linear(x)
+        x = self.activate(x)
+        x = self.proj(x)
+        return x
+
+class Block(nn.Module):
+    def __init__(self, config):
+        super().__init__()
+        self.mlp = MLP(config)
+        self.attention = CausalAttention(config)
+        self.ln1 = nn.LayerNorm(config.embed_dim)
+        self.ln2 = nn.LayerNorm(config.embed_dim)
+
+    def forward(self, x):
+        x = x + self.attention(self.ln1(x))
+        x = x + self.mlp(self.ln2(x))
+        return x
 
 class MyOLMoe(nn.Module):
     def __init__(self, config):
         super().__init__()
         self.token_embeddings = nn.Parameter(torch.randn(config.vocab_size, config.embed_dim))
         self.position_embeddings = nn.Parameter(torch.randn(config.block_size, config.embed_dim))
-        self.attention = CausalAttention(config)
-        self.proj = nn.Linear(config.head_size, vocab_size)
+        blocks = []
+        for _ in range(num_layers):
+            blocks.append(Block(config))
+        self.blocks = nn.Sequential(*blocks)
+
+        self.proj = nn.Linear(config.embed_dim, vocab_size)
 
     def forward(self, x):
         embeddings = self.token_embeddings[x] + self.position_embeddings[:x.shape[1]]
-        x = self.attention.forward(embeddings)
+        x = self.blocks(embeddings)
         logits = self.proj(x)
         return logits
 
