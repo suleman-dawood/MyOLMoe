@@ -4,13 +4,15 @@ import torch.nn.functional as F
 
 text = open("input.txt").read()
 characters = sorted(set(text))
-vocab_size = len(characters)
+
 batch_size = 16
+block_size = 32
 embed_dim = 32
+eval_step = 1000
 hidden_dim = 16
-eval_step = 1024
-num_epochs = 1000
 lr = 0.01
+num_epochs = 100000
+vocab_size = len(characters)
 
 
 class Tokenizer:
@@ -36,10 +38,17 @@ class MyOLMoe(nn.Module):
         self.weights2 = nn.Parameter(torch.randn(hidden_dim, vocab_size))
 
     def forward(self, x):
-        embeddings = self.token_embeddings[x]
+        embeddings = self.token_embeddings[x].mean(dim=1)
         h = F.relu(embeddings @ self.weights1)
         logits = h @ self.weights2
         return logits
+
+def get_batch(tok_ids):
+    start_indices = torch.randint(len(tok_ids) - block_size, (batch_size,))
+    x = tok_ids[start_indices[:, None] + torch.arange(block_size)]
+    y = tok_ids[start_indices + block_size]
+
+    return x,y
 
 
 tok = Tokenizer(characters)
@@ -49,16 +58,14 @@ model = MyOLMoe(vocab_size, embed_dim, hidden_dim)
 optimizer = torch.optim.Adam(model.parameters(), lr=lr)
 
 for epoch in range(num_epochs):
-    for i in range(0, len(tok_ids) - batch_size, batch_size):
-        current = tok_ids[i: i + batch_size]
-        target = tok_ids[i + 1: i + 1 + batch_size]
-        optimizer.zero_grad()
-        logits = model(current)
-        loss = F.cross_entropy(logits, target)
-        loss.backward()
-        optimizer.step()
+    current, target = get_batch(tok_ids)
+    optimizer.zero_grad()
+    logits = model(current)
+    loss = F.cross_entropy(logits, target)
+    loss.backward()
+    optimizer.step()
 
-        if i % eval_step == 0:
-            print(f"Loss = {loss.item()} at epoch {epoch}")
+    if epoch % eval_step == 0:
+        print(f"Loss = {loss.item()} at epoch {epoch}")
 
 print(f"Final Loss: {loss.item()}")
