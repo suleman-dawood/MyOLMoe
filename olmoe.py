@@ -9,7 +9,8 @@ batch_size = 16
 block_size = 32
 embed_dim = 64
 eval_step = 500
-head_size = 8
+head_num = 8
+head_size = embed_dim // head_num
 hidden_dim = 16
 lr = 0.0001
 num_epochs = 10000
@@ -40,29 +41,34 @@ class OLMoeConfig:
         self.block_size = block_size
         self.head_size = head_size
         self.num_layers = num_layers
+        self.head_num = head_num
 
 class CausalAttention(nn.Module):
     def __init__(self, config):
         super().__init__()
+        self.head_num = config.head_num
         self.head_size = config.head_size
-        self.query = nn.Linear(config.embed_dim, config.head_size)
-        self.key = nn.Linear(config.embed_dim, config.head_size)
-        self.value = nn.Linear(config.embed_dim, config.head_size)
-        self.proj = nn.Linear(config.head_size, config.embed_dim)
+        self.query = nn.Linear(config.embed_dim, config.embed_dim)
+        self.key = nn.Linear(config.embed_dim, config.embed_dim)
+        self.value = nn.Linear(config.embed_dim, config.embed_dim)
+        self.proj = nn.Linear(config.embed_dim, config.embed_dim)
         self.register_buffer("mask",
                              torch.tril(torch.ones(config.block_size, config.block_size)))
 
     def forward(self, x):
-        q = self.query(x)
-        k = self.key(x)
-        v = self.value(x)
-        block = x.shape[1]
+        batch, block, embed = x.shape
+
+        q = self.query(x).view(batch, block, self.head_num, self.head_size).transpose(1, 2)
+        k = self.key(x).view(batch, block, self.head_num, self.head_size).transpose(1, 2)
+        v = self.value(x).view(batch, block, self.head_num, self.head_size).transpose(1, 2)
 
         attention = q @ k.transpose(-2, -1)
         attention = attention / (self.head_size ** 0.5)
         attention = attention.masked_fill(self.mask[:block, :block] == 0, float('-inf'))
         attention = F.softmax(attention, dim=-1)
         attention = attention @ v
+
+        attention = attention.transpose(1, 2).reshape(batch, block, embed)
         return self.proj(attention)
 
 
@@ -101,7 +107,6 @@ class MyOLMoe(nn.Module):
         for _ in range(num_layers):
             blocks.append(Block(config))
         self.blocks = nn.Sequential(*blocks)
-
         self.proj = nn.Linear(config.embed_dim, vocab_size)
 
     def forward(self, x):
