@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+*.safetensors
+.venv/
+venv/
+.DS_Store
+/githubpill-reports
