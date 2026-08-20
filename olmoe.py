@@ -31,16 +31,17 @@ class Tokenizer:
 
 
 class MyOLMoe(nn.Module):
-    def __init__(self, vocab_size, embed_dim, hidden_dim):
+    def __init__(self, vocab_size, embed_dim, hidden_dim, block_size):
         super().__init__()
         self.token_embeddings = nn.Parameter(torch.randn(vocab_size, embed_dim))
-        self.weights1 = nn.Parameter(torch.randn(embed_dim, hidden_dim))
-        self.weights2 = nn.Parameter(torch.randn(hidden_dim, vocab_size))
+        self.ln1 = nn.Linear(block_size * embed_dim, hidden_dim)
+        self.ln2 = nn.Linear(hidden_dim, vocab_size)
+        self.activate = nn.ReLU()
 
     def forward(self, x):
-        embeddings = self.token_embeddings[x].mean(dim=1)
-        h = F.relu(embeddings @ self.weights1)
-        logits = h @ self.weights2
+        embeddings = self.token_embeddings[x].flatten(start_dim=1)
+        h = self.activate(self.ln1(embeddings))
+        logits = self.ln2(h)
         return logits
 
 def get_batch(tok_ids):
@@ -54,7 +55,7 @@ def get_batch(tok_ids):
 tok = Tokenizer(characters)
 tok_ids = torch.tensor(tok.encode(text))
 
-model = MyOLMoe(vocab_size, embed_dim, hidden_dim)
+model = MyOLMoe(vocab_size, embed_dim, hidden_dim, block_size)
 optimizer = torch.optim.Adam(model.parameters(), lr=lr)
 
 for epoch in range(num_epochs):
