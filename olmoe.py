@@ -5,6 +5,7 @@ import torch.nn.functional as F
 text = open("input.txt").read()
 characters = sorted(set(text))
 
+active_experts = 2
 batch_size = 16
 block_size = 32
 embed_dim = 64
@@ -12,8 +13,10 @@ eval_step = 500
 head_num = 8
 head_size = embed_dim // head_num
 hidden_dim = 16
+jitter_noise = 0.01
 lr = 0.0001
 num_epochs = 10000
+num_experts = 8
 num_layers = 8
 rope_theta = 10000
 vocab_size = len(characters)
@@ -44,6 +47,9 @@ class OLMoeConfig:
         self.num_layers = num_layers
         self.head_num = head_num
         self.rope_theta = rope_theta
+        self.active_experts = active_experts
+        self.num_experts = num_experts
+        self.jitter_noise = jitter_noise
 
 class CausalAttention(nn.Module):
     def __init__(self, config):
@@ -100,14 +106,80 @@ class CausalAttention(nn.Module):
         k = k * cos + self.rotate_half(k) * sin
         return q, k
 
-
-class MLP(nn.Module):
+class Router(nn.Module):
     def __init__(self, config):
         super().__init__()
-        self.up = nn.Linear(config.embed_dim, 4 * config.embed_dim)
-        self.gate = nn.Linear(config.embed_dim, 4 * config.embed_dim)
+        self.map = nn.Linear(config.embed_dim, config.num_experts, bias=False)
+        self.active_experts = config.active_experts
+        self.jitter_noise = config.jitter_noise
+
+    def forward(self, x):
+        logits = self.map(x)
+
+        if self.training and self.jitter_noise > 0:
+            noise = torch.rand_like(logits) * self.jitter_noise
+            logits = logits + noise
+
+        probabilities = F.softmax(logits, dim=-1)
+        vals, indices = torch.topk(probabilities, k=self.active_experts, dim=-1)
+
+        weights = vals / vals.sum(dim=-1, keepdim=True).clamp_min(1e-6)
+
+        return indices, weights, probabilities
+
+class Experts(nn.Module):
+    def __init__(self, config):
+        super().__init__()
+        self.experts = nn.ModuleList([MLP(config, bias=False) for i in range(config.num_experts)])
+
+    def forward(self, index, x):
+        return self.experts[index](x)
+
+class MOE(nn.Module):
+    def __init__(self, config):
+        super().__init__()
+        self.experts = Experts(config)
+        self.router = Router(config)
+        self.active_experts = config.active_experts
+        self.num_experts = config.num_experts
+
+    def forward(self, x):
+        indices, weights, probs = self.router(x)
+        batch, block, embed = x.shape
+        tokens = batch * block
+
+        f = torch.zeros(self.num_experts, device=x.device)
+        for e in range(self.num_experts):
+            f[e] = (indices == e).sum() / tokens
+        P = probs.mean(dim=(0, 1))
+        self.aux_loss = self.num_experts * (f * P).sum()
+
+        output = torch.zeros_like(x)
+        flat_x = x.view(tokens, embed)
+        flat_output = output.view(tokens, embed)
+        flat_indices = indices.view(tokens, self.active_experts)
+        flat_weights = weights.view(tokens, self.active_experts)
+        token_positions = torch.arange(tokens, device=x.device).view(tokens, 1).expand(tokens, self.active_experts)
+
+        for e in range(self.num_experts):
+            mask = flat_indices == e
+            if mask.any():
+                rows = flat_x.unsqueeze(1).expand(tokens, self.active_experts, embed)[mask]
+                w = flat_weights[mask]
+                contribution = self.experts(e, rows) * w.unsqueeze(-1)
+                flat_output.index_add_(0, token_positions[mask], contribution)
+
+        return flat_output.view(batch, block, embed)
+
+
+
+class MLP(nn.Module):
+    def __init__(self, config, bias=False):
+        super().__init__()
+        self.up = nn.Linear(config.embed_dim, 4 * config.embed_dim, bias=bias)
+        self.gate = nn.Linear(config.embed_dim, 4 * config.embed_dim, bias=bias)
         self.activate = nn.SiLU()
-        self.down = nn.Linear(4 * config.embed_dim, config.embed_dim)
+        self.down = nn.Linear(4 * config.embed_dim, config.embed_dim, bias=bias)
 
     def forward(self, x):
         x = self.activate(self.gate(x)) * self.up(x)
@@ -117,14 +189,14 @@ class MLP(nn.Module):
 class Block(nn.Module):
     def __init__(self, config):
         super().__init__()
-        self.mlp = MLP(config)
+        self.moe = MOE(config)
         self.attention = CausalAttention(config)
         self.norm1 = nn.RMSNorm(config.embed_dim)
         self.norm2 = nn.RMSNorm(config.embed_dim)
 
     def forward(self, x):
         x = x + self.attention(self.norm1(x))
-        x = x + self.mlp(self.norm2(x))
+        x = x + self.moe(self.norm2(x))
         return x
 
 class MyOLMoe(nn.Module):
@@ -170,9 +242,15 @@ for epoch in range(num_epochs):
     optimizer.zero_grad()
     logits = model(current)
     loss = F.cross_entropy(logits.view(-1, vocab_size), target.view(-1))
+    aux = 0
+    for block in model.blocks:
+        aux+= block.moe.aux_loss
+    loss = loss + 0.01 * aux
     loss.backward()
     optimizer.step()
 
+    model.eval()
     evaluate(epoch, eval_step, model, vocab_size)
+    model.train()
 
 print(f"Final Loss: {loss.item()}")
