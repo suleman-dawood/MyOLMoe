@@ -1,8 +1,10 @@
+import os
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-text = open("input.txt").read()
+_HERE = os.path.dirname(os.path.abspath(__file__))
+text = open(os.path.join(_HERE, "input.txt")).read()
 characters = sorted(set(text))
 
 active_experts = 2
@@ -12,7 +14,7 @@ embed_dim = 64
 eval_step = 500
 head_num = 8
 head_size = embed_dim // head_num
-hidden_dim = 16
+hidden_dim = 256  # MLP/expert intermediate width (4x embed in the toy; 1024 in the real OLMoE)
 jitter_noise = 0.01
 lr = 0.0001
 num_epochs = 10000
@@ -58,13 +60,14 @@ class CausalAttention(nn.Module):
         self.head_size = config.head_size
         self.rope_theta = config.rope_theta
 
-        self.query = nn.Linear(config.embed_dim, config.embed_dim)
-        self.key = nn.Linear(config.embed_dim, config.embed_dim)
-        self.value = nn.Linear(config.embed_dim, config.embed_dim)
-        self.proj = nn.Linear(config.embed_dim, config.embed_dim)
+        # attention_bias: false (matches the real model)
+        self.query = nn.Linear(config.embed_dim, config.embed_dim, bias=False)
+        self.key = nn.Linear(config.embed_dim, config.embed_dim, bias=False)
+        self.value = nn.Linear(config.embed_dim, config.embed_dim, bias=False)
+        self.proj = nn.Linear(config.embed_dim, config.embed_dim, bias=False)
 
-        self.q_norm = nn.RMSNorm(config.head_size)
-        self.k_norm = nn.RMSNorm(config.head_size)
+        self.q_norm = nn.RMSNorm(config.embed_dim)
+        self.k_norm = nn.RMSNorm(config.embed_dim)
         self.register_buffer("mask",
                              torch.tril(torch.ones(config.block_size, config.block_size)))
 
@@ -79,16 +82,14 @@ class CausalAttention(nn.Module):
     def forward(self, x):
         batch, block, embed = x.shape
 
-        q = self.query(x).view(batch, block, self.head_num, self.head_size).transpose(1, 2)
-        q = self.q_norm(q)
-        k = self.key(x).view(batch, block, self.head_num, self.head_size).transpose(1, 2)
-        k = self.k_norm(k)
+        q = self.q_norm(self.query(x)).view(batch, block, self.head_num, self.head_size).transpose(1, 2)
+        k = self.k_norm(self.key(x)).view(batch, block, self.head_num, self.head_size).transpose(1, 2)
         v = self.value(x).view(batch, block, self.head_num, self.head_size).transpose(1, 2)
         q, k = self.apply_rope(q, k, block)
         attention = q @ k.transpose(-2, -1)
         attention = attention / (self.head_size ** 0.5)
         attention = attention.masked_fill(self.mask[:block, :block] == 0, float('-inf'))
-        attention = F.softmax(attention, dim=-1)
+        attention = F.softmax(attention, dim=-1, dtype=torch.float32).to(attention.dtype)  # fp32 like HF
         attention = attention @ v
 
         attention = attention.transpose(1, 2).reshape(batch, block, embed)
@@ -120,12 +121,9 @@ class Router(nn.Module):
             noise = torch.rand_like(logits) * self.jitter_noise
             logits = logits + noise
 
-        probabilities = F.softmax(logits, dim=-1)
+        probabilities = F.softmax(logits, dim=-1, dtype=torch.float32)  # fp32 like HF
         vals, indices = torch.topk(probabilities, k=self.active_experts, dim=-1)
-
-        weights = vals / vals.sum(dim=-1, keepdim=True).clamp_min(1e-6)
-
-        return indices, weights, probabilities
+        return indices, vals.to(logits.dtype), probabilities  # no renormalization (norm_topk_prob: false)
 
 class Experts(nn.Module):
     def __init__(self, config):
@@ -164,7 +162,7 @@ class MOE(nn.Module):
         for e in range(self.num_experts):
             mask = flat_indices == e
             if mask.any():
-                rows = flat_x.unsqueeze(1).expand(tokens, self.active_experts, embed)[mask]
+                rows = flat_x[token_positions[mask]]   # direct gather (no [tokens,K,embed] expansion)
                 w = flat_weights[mask]
                 contribution = self.experts(e, rows) * w.unsqueeze(-1)
                 flat_output.index_add_(0, token_positions[mask], contribution)
@@ -176,10 +174,10 @@ class MOE(nn.Module):
 class MLP(nn.Module):
     def __init__(self, config, bias=False):
         super().__init__()
-        self.up = nn.Linear(config.embed_dim, 4 * config.embed_dim, bias=bias)
-        self.gate = nn.Linear(config.embed_dim, 4 * config.embed_dim, bias=bias)
+        self.up = nn.Linear(config.embed_dim, config.hidden_dim, bias=bias)
+        self.gate = nn.Linear(config.embed_dim, config.hidden_dim, bias=bias)
         self.activate = nn.SiLU()
-        self.down = nn.Linear(4 * config.embed_dim, config.embed_dim, bias=bias)
+        self.down = nn.Linear(config.hidden_dim, config.embed_dim, bias=bias)
 
     def forward(self, x):
         x = self.activate(self.gate(x)) * self.up(x)
@@ -204,14 +202,16 @@ class MyOLMoe(nn.Module):
         super().__init__()
         self.token_embeddings = nn.Parameter(torch.randn(config.vocab_size, config.embed_dim))
         blocks = []
-        for _ in range(num_layers):
+        for _ in range(config.num_layers):
             blocks.append(Block(config))
         self.blocks = nn.Sequential(*blocks)
-        self.proj = nn.Linear(config.embed_dim, vocab_size)
+        self.norm = nn.RMSNorm(config.embed_dim)  # final norm before lm_head (real model)
+        self.proj = nn.Linear(config.embed_dim, config.vocab_size, bias=False)  # untied lm_head
 
     def forward(self, x):
         embeddings = self.token_embeddings[x]
         x = self.blocks(embeddings)
+        x = self.norm(x)
         logits = self.proj(x)
         return logits
 
@@ -231,26 +231,31 @@ def evaluate(epoch, eval_step, model, vocab_size):
                 total += F.cross_entropy(model(x).view(-1, vocab_size), y.view(-1)).item()
         print(f"Eval loss = {total / 50:.4f} at epoch {epoch}")
 
-tok = Tokenizer(characters)
-tok_ids = torch.tensor(tok.encode(text))
+def main():
+    tok = Tokenizer(characters)
+    tok_ids = torch.tensor(tok.encode(text))
 
-model = MyOLMoe(OLMoeConfig())
-optimizer = torch.optim.Adam(model.parameters(), lr=lr)
+    model = MyOLMoe(OLMoeConfig())
+    optimizer = torch.optim.Adam(model.parameters(), lr=lr)
 
-for epoch in range(num_epochs):
-    current, target = get_batch(tok_ids)
-    optimizer.zero_grad()
-    logits = model(current)
-    loss = F.cross_entropy(logits.view(-1, vocab_size), target.view(-1))
-    aux = 0
-    for block in model.blocks:
-        aux+= block.moe.aux_loss
-    loss = loss + 0.01 * aux
-    loss.backward()
-    optimizer.step()
+    for epoch in range(num_epochs):
+        current, target = get_batch(tok_ids)
+        optimizer.zero_grad()
+        logits = model(current)
+        loss = F.cross_entropy(logits.view(-1, vocab_size), target.view(-1))
+        aux = 0
+        for block in model.blocks:
+            aux += block.moe.aux_loss
+        loss = loss + 0.01 * aux
+        loss.backward()
+        optimizer.step()
 
-    model.eval()
-    evaluate(epoch, eval_step, model, vocab_size)
-    model.train()
+        model.eval()
+        evaluate(epoch, eval_step, model, vocab_size)
+        model.train()
 
-print(f"Final Loss: {loss.item()}")
+    print(f"Final Loss: {loss.item()}")
+
+
+if __name__ == "__main__":
+    main()
