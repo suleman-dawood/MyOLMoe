@@ -53,6 +53,21 @@ class OLMoeConfig:
         self.num_experts = num_experts
         self.jitter_noise = jitter_noise
 
+class RMSNorm(nn.Module):
+
+    def __init__(self, dim, eps=1e-5):
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(dim))
+        self.eps = eps
+
+    def forward(self, x):
+        inp_dtype = x.dtype
+        x = x.float()
+        variance = x.pow(2).mean(-1, keepdim=True)
+        x = x * torch.rsqrt(variance + self.eps)
+        return (self.weight * x).to(inp_dtype)
+
+
 class CausalAttention(nn.Module):
     def __init__(self, config):
         super().__init__()
@@ -66,10 +81,8 @@ class CausalAttention(nn.Module):
         self.value = nn.Linear(config.embed_dim, config.embed_dim, bias=False)
         self.proj = nn.Linear(config.embed_dim, config.embed_dim, bias=False)
 
-        self.q_norm = nn.RMSNorm(config.embed_dim)
-        self.k_norm = nn.RMSNorm(config.embed_dim)
-        self.register_buffer("mask",
-                             torch.tril(torch.ones(config.block_size, config.block_size)))
+        self.q_norm = RMSNorm(config.embed_dim)
+        self.k_norm = RMSNorm(config.embed_dim)
 
         half = config.head_size // 2
         inv_freq = 1.0 / (self.rope_theta ** (torch.arange(0, half).float() / half))
@@ -79,30 +92,40 @@ class CausalAttention(nn.Module):
         self.register_buffer("rope_cos", emb.cos())
         self.register_buffer("rope_sin", emb.sin())
 
-    def forward(self, x):
-        batch, block, embed = x.shape
+    def forward(self, x, cached_kv=None):
+        batch, seq, embed = x.shape
 
-        q = self.q_norm(self.query(x)).view(batch, block, self.head_num, self.head_size).transpose(1, 2)
-        k = self.k_norm(self.key(x)).view(batch, block, self.head_num, self.head_size).transpose(1, 2)
-        v = self.value(x).view(batch, block, self.head_num, self.head_size).transpose(1, 2)
-        q, k = self.apply_rope(q, k, block)
-        attention = q @ k.transpose(-2, -1)
-        attention = attention / (self.head_size ** 0.5)
-        attention = attention.masked_fill(self.mask[:block, :block] == 0, float('-inf'))
-        attention = F.softmax(attention, dim=-1, dtype=torch.float32).to(attention.dtype)  # fp32 like HF
+        q = self.q_norm(self.query(x)).view(batch, seq, self.head_num, self.head_size).transpose(1, 2)
+        k = self.k_norm(self.key(x)).view(batch, seq, self.head_num, self.head_size).transpose(1, 2)
+        v = self.value(x).view(batch, seq, self.head_num, self.head_size).transpose(1, 2)
+
+        past_len = 0
+        if cached_kv is not None:
+            past_len = cached_kv[0].shape[2]
+            q, k = self.apply_rope(q, k, past_len, seq)
+            k = torch.cat([cached_kv[0], k], dim=2)
+            v = torch.cat([cached_kv[1], v], dim=2)
+        else:
+            q, k = self.apply_rope(q, k, 0, seq)
+
+        attention = q @ k.transpose(-2, -1) / (self.head_size ** 0.5)
+        mask = torch.tril(torch.ones(seq, past_len + seq, dtype=torch.bool, device=x.device),
+                          diagonal=past_len)
+        attention = attention.masked_fill(~mask, float('-inf'))
+        attention = F.softmax(attention, dim=-1, dtype=torch.float32).to(attention.dtype)
         attention = attention @ v
 
-        attention = attention.transpose(1, 2).reshape(batch, block, embed)
-        return self.proj(attention)
+        attention = attention.transpose(1, 2).reshape(batch, seq, embed)
+        return self.proj(attention), (k, v)
 
     @staticmethod
     def rotate_half(x):
         x1, x2 = x.chunk(2, dim=-1)
         return torch.cat((-x2, x1), dim=-1)
 
-    def apply_rope(self, q, k, block):
-        cos = self.rope_cos[:block]
-        sin = self.rope_sin[:block]
+    def apply_rope(self, q, k, start, length):
+        cos = self.rope_cos[start:start + length].to(q.dtype)
+        sin = self.rope_sin[start:start + length].to(q.dtype)
         q = q * cos + self.rotate_half(q) * sin
         k = k * cos + self.rotate_half(k) * sin
         return q, k
@@ -146,11 +169,14 @@ class MOE(nn.Module):
         batch, block, embed = x.shape
         tokens = batch * block
 
-        f = torch.zeros(self.num_experts, device=x.device)
-        for e in range(self.num_experts):
-            f[e] = (indices == e).sum() / tokens
-        P = probs.mean(dim=(0, 1))
-        self.aux_loss = self.num_experts * (f * P).sum()
+        if self.training:
+            f = torch.zeros(self.num_experts, device=x.device)
+            for e in range(self.num_experts):
+                f[e] = (indices == e).sum() / tokens
+            P = probs.mean(dim=(0, 1))
+            self.aux_loss = self.num_experts * (f * P).sum()
+        else:
+            self.aux_loss = 0.0
 
         output = torch.zeros_like(x)
         flat_x = x.view(tokens, embed)
@@ -189,13 +215,14 @@ class Block(nn.Module):
         super().__init__()
         self.moe = MOE(config)
         self.attention = CausalAttention(config)
-        self.norm1 = nn.RMSNorm(config.embed_dim)
-        self.norm2 = nn.RMSNorm(config.embed_dim)
+        self.norm1 = RMSNorm(config.embed_dim)
+        self.norm2 = RMSNorm(config.embed_dim)
 
-    def forward(self, x):
-        x = x + self.attention(self.norm1(x))
+    def forward(self, x, cached_kv=None):
+        attn_out, kv = self.attention(self.norm1(x), cached_kv)
+        x = x + attn_out
         x = x + self.moe(self.norm2(x))
-        return x
+        return x, kv
 
 class MyOLMoe(nn.Module):
     def __init__(self, config):
@@ -205,15 +232,20 @@ class MyOLMoe(nn.Module):
         for _ in range(config.num_layers):
             blocks.append(Block(config))
         self.blocks = nn.Sequential(*blocks)
-        self.norm = nn.RMSNorm(config.embed_dim)  # final norm before lm_head (real model)
-        self.proj = nn.Linear(config.embed_dim, config.vocab_size, bias=False)  # untied lm_head
+        self.norm = RMSNorm(config.embed_dim)
+        self.proj = nn.Linear(config.embed_dim, config.vocab_size, bias=False)
 
-    def forward(self, x):
-        embeddings = self.token_embeddings[x]
-        x = self.blocks(embeddings)
+    def forward(self, ids, cache=None):
+        use_cache = cache is not None
+        x = self.token_embeddings[ids]
+        new_cache = [] if use_cache else None
+        for i, block in enumerate(self.blocks):
+            cached_kv = cache[i] if use_cache and i < len(cache) else None
+            x, kv = block(x, cached_kv)
+            if use_cache:
+                new_cache.append(kv)
         x = self.norm(x)
-        logits = self.proj(x)
-        return logits
+        return self.proj(x), new_cache
 
 def get_batch(tok_ids):
     start_indices = torch.randint(len(tok_ids) - block_size - 1, (batch_size,))
@@ -222,13 +254,14 @@ def get_batch(tok_ids):
 
     return x,y
 
-def evaluate(epoch, eval_step, model, vocab_size):
+def evaluate(epoch, eval_step, model, vocab_size, tok_ids):
     if epoch % eval_step == 0:
         with torch.no_grad():
             total = 0.0
             for _ in range(50):
                 x, y = get_batch(tok_ids)
-                total += F.cross_entropy(model(x).view(-1, vocab_size), y.view(-1)).item()
+                logits, _ = model(x)
+                total += F.cross_entropy(logits.view(-1, vocab_size), y.view(-1)).item()
         print(f"Eval loss = {total / 50:.4f} at epoch {epoch}")
 
 def main():
@@ -241,7 +274,7 @@ def main():
     for epoch in range(num_epochs):
         current, target = get_batch(tok_ids)
         optimizer.zero_grad()
-        logits = model(current)
+        logits, _ = model(current)
         loss = F.cross_entropy(logits.view(-1, vocab_size), target.view(-1))
         aux = 0
         for block in model.blocks:
@@ -251,7 +284,7 @@ def main():
         optimizer.step()
 
         model.eval()
-        evaluate(epoch, eval_step, model, vocab_size)
+        evaluate(epoch, eval_step, model, vocab_size, tok_ids)
         model.train()
 
     print(f"Final Loss: {loss.item()}")

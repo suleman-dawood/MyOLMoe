@@ -107,7 +107,14 @@ def load_weights(model, model_dir):
     return sum(p.numel() for p in params.values())
 
 @torch.no_grad()
-def sample_next(logits, temperature, top_k, top_p):
+def sample_next(logits, temperature, top_k, top_p, repetition_penalty=1.0, past_ids=None):
+    if repetition_penalty != 1.0 and past_ids is not None and past_ids.numel() > 0:
+        seen = torch.unique(past_ids)
+        vals = logits[seen]
+        vals = torch.where(vals > 0, vals / repetition_penalty, vals * repetition_penalty)
+        logits = logits.clone()
+        logits[seen] = vals
+
     if temperature <= 0.0:
         return logits.argmax(dim=-1, keepdim=True)
 
@@ -129,7 +136,8 @@ def sample_next(logits, temperature, top_k, top_p):
 
 
 @torch.no_grad()
-def generate(model, cfg, tokenizer, prompt, max_new, temperature, top_k, top_p):
+def generate(model, cfg, tokenizer, prompt, max_new, temperature, top_k, top_p,
+             repetition_penalty=1.0):
     ids = tokenizer.encode(prompt, add_special_tokens=False)
     if not ids:
         raise ValueError("Prompt tokenized to nothing — is it empty?")
@@ -139,13 +147,15 @@ def generate(model, cfg, tokenizer, prompt, max_new, temperature, top_k, top_p):
 
     ids = torch.tensor([ids], dtype=torch.long)
     generated = []
+    cache = []
     start = time.time()
 
     for step in range(max_new):
-        logits = model(ids)[0, -1]                       # [vocab] at last position
-        nxt = sample_next(logits, temperature, top_k, top_p).item()
+        logits, cache = model(ids, cache)
+        nxt = sample_next(logits[0, -1], temperature, top_k, top_p,
+                          repetition_penalty, ids[0]).item()
         generated.append(nxt)
-        ids = torch.cat([ids, torch.tensor([[nxt]], dtype=torch.long)], dim=1)
+        ids = torch.tensor([[nxt]], dtype=torch.long)
 
         if nxt == cfg.eos_token_id:
             print(f"\n[hit EOS after {step + 1} tokens]", file=sys.stderr)
@@ -168,6 +178,8 @@ def main():
     ap.add_argument("--temperature", type=float, default=0.0, help="0 = greedy")
     ap.add_argument("--top-k", type=int, default=50)
     ap.add_argument("--top-p", type=float, default=0.95)
+    ap.add_argument("--repetition-penalty", type=float, default=1.0,
+                    help=">1.0 penalizes repeated tokens (e.g. 1.1); 1.0 = off")
     ap.add_argument("--seed", type=int, default=None)
     args = ap.parse_args()
 
@@ -192,7 +204,8 @@ def main():
 
     print(f"\n--- prompt ---\n{args.prompt}\n--- completion ---\n", flush=True)
     completion = generate(model, cfg, tokenizer, args.prompt,
-                          args.max_new_tokens, args.temperature, args.top_k, args.top_p)
+                          args.max_new_tokens, args.temperature, args.top_k, args.top_p,
+                          args.repetition_penalty)
     print(completion, flush=True)
 
 
